@@ -135,36 +135,161 @@ function parseDateSearch(term) {
   };
 }
 
-function filter(term) {
-  term = (term || '').toLowerCase().trim();
-  const dateSearch = parseDateSearch(term);
-  const matchingEntries = [];
-  entries.forEach((entry) => {
-    const dateMatches = dateSearch && (dateSearch.year
-      ? entry.dataset.date === `${dateSearch.year}-${dateSearch.month}-${dateSearch.day}`
-      : entry.dataset.date?.endsWith(`-${dateSearch.month}-${dateSearch.day}`));
+// Each row defines the Japanese and English labels followed by equivalent names.
+const searchKeywords = [
+  ['井戸', 'well'],
+  ['トマト', 'tomatoes'],
+  ['キュウリ', 'cucumbers', '胡瓜'],
+  ['母親', 'mother'],
+  ['茄子', 'eggplants', 'ナス', 'なすび', 'aubergine'],
+  ['ミニトマト', 'cherry tomatoes', 'プチトマト', 'mini tomato'],
+  ['麦', 'barley/wheat'],
+  ['レタス', 'lettuce'],
+  ['イチゴ', 'strawberries', '苺'],
+  ['ネバリスター', 'Nebaristar yam', 'nebaristar'],
+  ['生姜', 'ginger', 'ショウガ'],
+  ['空芯菜', 'water spinach', '空心菜', 'クウシンサイ', 'エンサイ', 'kangkong', 'ong choy'],
+  ['ブロッコリー', 'broccoli', 'ブロッコリ', 'スティックセニョール', 'stick señor', 'stick senor', 'broccolini'],
+  ['ニンニク', 'garlic', '大蒜'],
+  ['チンゲン菜', 'bok choy', 'チンゲンサイ', '青梗菜', '青江菜', 'pak choi', 'pak choy', 'bok choi', 'bokchoy'],
+];
+
+const englishSingulars = new Map([
+  ['potatoes', 'potato'],
+  ['tomatoes', 'tomato'],
+  ['leaves', 'leaf'],
+  ['knives', 'knife'],
+]);
+
+function singularEnglish(word) {
+  const singular = englishSingulars.get(word);
+  if (singular) return singular;
+  if (word.length <= 3 || /(?:ss|us|is)$/.test(word) || word === 'news') return word;
+  if (/[^aeiou]ies$/.test(word)) return word.slice(0, -3) + 'y';
+  if (/(?:ch|sh|ss|x|zz)es$/.test(word)) return word.slice(0, -2);
+  return word.endsWith('s') ? word.slice(0, -1) : word;
+}
+
+function normalizeSearchText(text) {
+  return text.normalize('NFKC').toLowerCase()
+    // Match hiragana and katakana spellings without stripping voiced marks.
+    .replace(/[ァ-ヶ]/g, (kana) => String.fromCharCode(kana.charCodeAt(0) - 0x60))
+    .replace(/[-‐‑‒–—]+/g, ' ')
+    .replace(/[a-zñ]+/g, singularEnglish)
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+const aliasesByName = new Map();
+function addSearchAliases(names) {
+  const aliases = names.map(normalizeSearchText);
+  aliases.forEach((name) => aliasesByName.set(name, aliases));
+}
+
+searchKeywords.forEach(([japanese, english, ...aliases]) => {
+  // The Japanese 麦 label also finds crops such as oats. The English button names two crops.
+  if (!english.includes('/')) addSearchAliases([japanese, english, ...aliases]);
+});
+addSearchAliases(['大麦', 'barley']);
+addSearchAliases(['小麦', 'wheat']);
+
+const longestAlias = Math.max(...[...aliasesByName.keys()].map((name) => name.split(' ').length));
+
+function compileKeywordSearch(query) {
+  const groups = normalizeSearchText(query).split(/[/,、，;；]+/).map((group) => group.trim()).filter(Boolean);
+  const alternatives = groups.map((group) => {
+    const words = group.split(' ');
+    const requirements = [];
+    for (let start = 0; start < words.length;) {
+      // Keep named multiword crops together, including within a longer query.
+      let length = Math.min(longestAlias, words.length - start);
+      let name = words.slice(start, start + length).join(' ');
+      while (length > 1 && !aliasesByName.has(name)) {
+        length -= 1;
+        name = words.slice(start, start + length).join(' ');
+      }
+      start += length;
+
+      const aliases = aliasesByName.get(name) || [name];
+      const patterns = aliases.map((alias) => {
+        const escaped = alias.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const prefix = /^[a-zñ]/.test(alias) ? '(?:^|[^a-zñ])' : '';
+        const suffix = /[a-zñ]$/.test(alias) ? '(?=$|[^a-zñ])' : '';
+        return new RegExp(prefix + escaped + suffix);
+      });
+      requirements.push((text) => patterns.some((pattern) => pattern.test(text)));
+    }
+    return (text) => requirements.every((matches) => matches(text));
+  });
+  return (text) => !alternatives.length || alternatives.some((matches) => matches(text));
+}
+
+function initializeSearch() {
+  if (!q) return;
+
+  const isJapanese = document.documentElement.lang === 'ja';
+  const searchIndex = entries.map((entry) => ({
+    entry,
+    text: normalizeSearchText(entry.dataset.text?.trim() || ['.diary', '.memo', '.weekday']
+      .map((selector) => entry.querySelector(selector)?.textContent || '').join(' ')),
+  }));
+
+  const chips = document.querySelector('.chips');
+  const resultCount = document.createElement('p');
+  resultCount.setAttribute('role', 'status');
+  resultCount.hidden = true;
+  if (chips) chips.after(resultCount);
+
+  function filter(query) {
+    const dateSearch = parseDateSearch(query);
     if (dateSearch) {
-      entry.classList.remove('hidden');
-      if (dateMatches) matchingEntries.push(entry);
+      resultCount.hidden = true;
+      entries.forEach((entry) => entry.classList.remove('hidden'));
+      const dateSuffix = `-${dateSearch.month}-${dateSearch.day}`;
+      const match = entries.find((entry) => dateSearch.year
+        ? entry.dataset.date === dateSearch.year + dateSuffix
+        : entry.dataset.date?.endsWith(dateSuffix));
+      if (match) {
+        requestAnimationFrame(() => match.scrollIntoView({ behavior: 'smooth', block: 'start' }));
+      }
       return;
     }
 
-    entry.classList.toggle('hidden', term && !entry.dataset.text.includes(term));
-  });
-
-  if (dateSearch && matchingEntries.length) {
-    requestAnimationFrame(() => {
-      matchingEntries[0].scrollIntoView({ behavior: 'smooth', block: 'start' });
+    const matches = compileKeywordSearch(query);
+    let count = 0;
+    searchIndex.forEach(({ entry, text }) => {
+      const visible = matches(text);
+      entry.classList.toggle('hidden', !visible);
+      if (visible) count += 1;
     });
+    resultCount.hidden = !query.trim();
+    resultCount.textContent = isJapanese ? `${count}件` : `${count} ${count === 1 ? 'entry' : 'entries'}`;
   }
-}
 
-q?.addEventListener('input', (event) => filter(event.target.value));
-document.querySelectorAll('.chip').forEach((button) => button.addEventListener('click', () => {
-  q.value = button.dataset.keyword;
-  filter(q.value);
-  window.scrollTo({ top: document.querySelector('.toolbar').offsetTop, behavior: 'smooth' });
-}));
+  q.addEventListener('input', (event) => filter(event.target.value));
+  if (!chips) return;
+
+  const buttons = searchKeywords.map(([japanese, english]) => {
+    const keyword = isJapanese ? japanese : english;
+    const matches = compileKeywordSearch(keyword);
+    const count = searchIndex.filter(({ text }) => matches(text)).length;
+    const button = document.createElement('button');
+    button.className = 'chip';
+    button.type = 'button';
+    button.dataset.keyword = keyword;
+    const badge = document.createElement('span');
+    badge.textContent = count;
+    button.append(keyword + ' ', badge);
+    button.addEventListener('click', () => {
+      q.value = keyword;
+      filter(keyword);
+      window.scrollTo({ top: document.querySelector('.toolbar')?.offsetTop ?? 0, behavior: 'smooth' });
+    });
+    return button;
+  });
+  chips.replaceChildren(...buttons);
+  if (q.value) filter(q.value);
+}
 
 function initializeLightbox() {
   const photoLinks = [...document.querySelectorAll('.photo-link')];
@@ -416,5 +541,6 @@ function initializeReadAloud() {
 }
 
 initializeLanguageSwitch();
+initializeSearch();
 initializeLightbox();
 initializeReadAloud();
